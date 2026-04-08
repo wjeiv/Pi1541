@@ -40,6 +40,240 @@ extern Options options;
 #define PNG_WIDTH 320
 #define PNG_HEIGHT 200
 
+// Precomputed sine table (256 entries for one full rotation, scaled by 1024)
+// sin_table[i] = (int)(sin(i * 2*PI / 256) * 1024)
+static const short sin_table[256] = {
+	0,25,50,75,100,125,150,175,199,224,248,273,297,321,344,368,
+	391,414,437,460,482,504,526,547,568,589,609,629,649,668,687,706,
+	724,742,759,776,793,809,825,840,855,870,884,898,911,924,936,948,
+	959,970,981,991,1001,1010,1019,1027,1035,1042,1049,1056,1062,1067,1072,1077,
+	1081,1085,1088,1091,1093,1095,1097,1098,1099,1099,1099,1099,1098,1097,1095,1093,
+	1091,1088,1085,1081,1077,1072,1067,1062,1056,1049,1042,1035,1027,1019,1010,1001,
+	991,981,970,959,948,936,924,911,898,884,870,855,840,825,809,793,
+	776,759,742,724,706,687,668,649,629,609,589,568,547,526,504,482,
+	460,437,414,391,368,344,321,297,273,248,224,199,175,150,125,100,
+	75,50,25,0,-25,-50,-75,-100,-125,-150,-175,-199,-224,-248,-273,-297,
+	-321,-344,-368,-391,-414,-437,-460,-482,-504,-526,-547,-568,-589,-609,-629,-649,
+	-668,-687,-706,-724,-742,-759,-776,-793,-809,-825,-840,-855,-870,-884,-898,-911,
+	-924,-936,-948,-959,-970,-981,-991,-1001,-1010,-1019,-1027,-1035,-1042,-1049,-1056,-1062,
+	-1067,-1072,-1077,-1081,-1085,-1088,-1091,-1093,-1095,-1097,-1098,-1099,-1099,-1099,-1099,-1098,
+	-1097,-1095,-1093,-1091,-1088,-1085,-1081,-1077,-1072,-1067,-1062,-1056,-1049,-1042,-1035,-1027,
+	-1019,-1010,-1001,-991,-981,-970,-959,-948,-936,-924,-911,-898,-884,-870,-855,-840,
+};
+
+// Fast integer atan2 returning 0..255 (256 = full circle)
+// Uses the sin_table for reverse lookup
+static unsigned char fast_atan2(int dy, int dx)
+{
+	if (dx == 0 && dy == 0)
+		return 0;
+
+	// Determine octant and normalize
+	int abs_dx = dx < 0 ? -dx : dx;
+	int abs_dy = dy < 0 ? -dy : dy;
+
+	// Use the identity: angle = atan2(dy, dx)
+	// Map to 0..255 where 0=right, 64=down, 128=left, 192=up
+	// (screen coordinates: y increases downward)
+	unsigned char angle;
+
+	if (abs_dx >= abs_dy)
+	{
+		// Octants 0,3,4,7 - ratio = dy/dx, range [-1,1]
+		// Linear approximation: atan(r) ~ r * 32 / 1 (for small r in 256-unit circle)
+		int ratio = (abs_dy * 32) / abs_dx;  // 0..32
+		if (dx >= 0)
+		{
+			if (dy >= 0)
+				angle = (unsigned char)ratio;           // Octant 0: 0..32
+			else
+				angle = (unsigned char)(256 - ratio);   // Octant 7: 224..256
+		}
+		else
+		{
+			if (dy >= 0)
+				angle = (unsigned char)(128 - ratio);   // Octant 3: 96..128
+			else
+				angle = (unsigned char)(128 + ratio);   // Octant 4: 128..160
+		}
+	}
+	else
+	{
+		// Octants 1,2,5,6 - ratio = dx/dy, range [-1,1]
+		int ratio = (abs_dx * 32) / abs_dy;  // 0..32
+		if (dy >= 0)
+		{
+			if (dx >= 0)
+				angle = (unsigned char)(64 - ratio);    // Octant 1: 32..64
+			else
+				angle = (unsigned char)(64 + ratio);    // Octant 2: 64..96
+		}
+		else
+		{
+			if (dx >= 0)
+				angle = (unsigned char)(192 + ratio);   // Octant 6: 192..224
+			else
+				angle = (unsigned char)(192 - ratio);   // Octant 5: 160..192
+		}
+	}
+
+	return angle;
+}
+
+// Draw the BAM visualization as a circular floppy disk image
+// origin_x, origin_y: top-left of drawing area
+// area_w, area_h: dimensions of drawing area
+// bamBuffer: raw BAM sector data (sector 0 of track 18)
+// lastTrackUsed: 0-indexed last track (e.g., 34 for 35 tracks)
+// bamOffset, guess40: BAM format parameters
+// Colors: freeColour, usedColour, textColour for track 18 highlight
+static void DrawDiskCircular(ScreenBase* screenMain, u32 origin_x, u32 origin_y,
+	u32 area_w, u32 area_h,
+	unsigned char* bamBuffer, int lastTrackUsed,
+	int bamOffset, int guess40,
+	u32 freeColour, u32 usedColour, u32 textColour)
+{
+	// Disk geometry: circle centered in the area, limited by shorter dimension
+	int diameter = (int)(area_h < area_w ? area_h : area_w) - 4;
+	int cx = (int)origin_x + (int)area_w / 2;
+	int cy = (int)origin_y + diameter / 2 + 2;
+	int outer_r = diameter / 2;
+	int inner_r = outer_r / 4;               // Center hole ~25% of radius
+	int numTracks = lastTrackUsed + 1;
+
+	int outer_r_sq = outer_r * outer_r;
+	int inner_r_sq = inner_r * inner_r;
+
+	// Precompute squared radius boundaries for each track
+	// Track 0 (outermost) to track N (innermost)
+	// track_r_sq[i] = squared radius of the OUTER edge of track i
+	// A 1-pixel gap is inserted between tracks by shrinking each track ring slightly
+	int track_r_inner[42];
+	int track_r_outer[42];
+	int track_r_inner_sq[42];
+	int track_r_outer_sq[42];
+
+	int usable_r = outer_r - inner_r;  // radial pixels available for tracks
+
+	for (int t = 0; t < numTracks && t < 42; t++)
+	{
+		// Map track t to radial position: track 0 = outermost
+		int r_out = outer_r - (t * usable_r) / numTracks;
+		int r_in  = outer_r - ((t + 1) * usable_r) / numTracks;
+		// Leave 1-pixel gap at inner edge of each track ring
+		if (r_out - r_in > 2)
+			r_in += 1;
+		track_r_outer[t] = r_out;
+		track_r_inner[t] = r_in;
+		track_r_outer_sq[t] = r_out * r_out;
+		track_r_inner_sq[t] = r_in * r_in;
+	}
+
+	// Draw the disk: scan all pixels in the bounding box
+	u32 darkColour = RGBA(0x10, 0x10, 0x10, 0xFF);
+	u32 hubColour = RGBA(0x30, 0x30, 0x30, 0xFF);
+	u32 gapColour = RGBA(0x08, 0x08, 0x08, 0xFF);
+
+	for (int py = cy - outer_r; py <= cy + outer_r; py++)
+	{
+		int dy = py - cy;
+		int dy_sq = dy * dy;
+
+		for (int px = cx - outer_r; px <= cx + outer_r; px++)
+		{
+			int dx = px - cx;
+			int r_sq = dx * dx + dy_sq;
+
+			// Outside the disk
+			if (r_sq > outer_r_sq)
+				continue;
+
+			// Center hole
+			if (r_sq < inner_r_sq)
+			{
+				screenMain->PlotPixel(px, py, hubColour);
+				continue;
+			}
+
+			// Find which track this pixel belongs to
+			int trackIdx = -1;
+			for (int t = 0; t < numTracks && t < 42; t++)
+			{
+				if (r_sq < track_r_outer_sq[t] && r_sq >= track_r_inner_sq[t])
+				{
+					trackIdx = t;
+					break;
+				}
+			}
+
+			// In the gap between tracks or between last track and center hole
+			if (trackIdx < 0)
+			{
+				screenMain->PlotPixel(px, py, gapColour);
+				continue;
+			}
+
+			// Compute angle (0..255 = full circle, 0 = right, 64 = down)
+			unsigned char angle = fast_atan2(dy, dx);
+
+			// Determine number of sectors for this track
+			unsigned numSectors = DiskImage::SectorsPerTrackD64(trackIdx);
+			// sector_size in 256ths of a circle
+			// sectorIdx = angle * numSectors / 256
+			unsigned sectorIdx = ((unsigned)angle * numSectors) >> 8;
+			if (sectorIdx >= numSectors)
+				sectorIdx = numSectors - 1;
+
+			// Check for sector boundary gap (thin line between sectors)
+			// sector starts at angle = sectorIdx * 256 / numSectors
+			// sector ends at angle = (sectorIdx+1) * 256 / numSectors
+			unsigned sector_start_angle = (sectorIdx * 256) / numSectors;
+			unsigned sector_end_angle = ((sectorIdx + 1) * 256) / numSectors;
+			// 1-unit gap at sector boundary
+			if (angle == (unsigned char)sector_start_angle && numSectors <= 21)
+			{
+				screenMain->PlotPixel(px, py, gapColour);
+				continue;
+			}
+
+			// Look up BAM data to determine free/used
+			int bamOff = bamOffset;
+			if (trackIdx >= 35)
+				bamOff = guess40;
+
+			u32 colour;
+			if (!bamOff && trackIdx >= 35)
+			{
+				colour = darkColour;
+			}
+			else if ((trackIdx + 1) == 18)
+			{
+				// Track 18 (directory track): always show as highlighted
+				colour = textColour;
+			}
+			else
+			{
+				u32 bits = bamBuffer[bamOff + 1 + (sectorIdx >> 3) + trackIdx * BAM_ENTRY_SIZE];
+				if (bits & (1 << (sectorIdx & 0x7)))
+					colour = freeColour;
+				else
+					colour = usedColour;
+			}
+
+			screenMain->PlotPixel(px, py, colour);
+		}
+	}
+
+	// Draw outer rim (1 pixel circle border)
+	// Approximate circle with angular steps using sin_table
+	for (int i = 0; i < 256; i++)
+	{
+		int rx = (sin_table[(i + 64) & 255] * outer_r) / 1024;  // cos
+		int ry = (sin_table[i] * outer_r) / 1024;                // sin
+		screenMain->PlotPixel(cx + rx, cy + ry, RGBA(0x50, 0x50, 0x50, 0xFF));
+	}
+}
+
 extern void GlobalSetDeviceID(u8 id);
 extern void CheckAutoMountImage(EXIT_TYPE reset_reason , FileBrowser* fileBrowser);
 
@@ -1497,12 +1731,9 @@ void FileBrowser::DisplayDiskInfo(DiskImage* diskImage, const char* filenameForI
 
 	u32 usedColour = palette[VIC2_COLOUR_INDEX_RED];
 	u32 freeColour = palette[VIC2_COLOUR_INDEX_LGREEN];
-	u32 thisColour = 0;
 	u32 BAMOffsetX = screenMain->ScaleX(400);
 
 	u32 bmBAMOffsetX = screenMain->ScaleX(1024) - PNG_WIDTH;
-	u32 x_px = 0;
-	u32 y_px = 0;
 
 	ClearScreen();
 
@@ -1579,10 +1810,6 @@ void FileBrowser::DisplayDiskInfo(DiskImage* diskImage, const char* filenameForI
 		int bamOffset = BAM_OFFSET;
 		int guess40 = 0;
 
-		x_px = bmBAMOffsetX;
-		int x_size = PNG_WIDTH/lastTrackUsed;
-		int y_size = PNG_HEIGHT/21;
-
 // try to guess the 40 track format
 		if (lastTrackUsed == 39)
 		{
@@ -1613,30 +1840,11 @@ void FileBrowser::DisplayDiskInfo(DiskImage* diskImage, const char* filenameForI
 
 			if (bamOffset && (bamTrack + 1) != 18)
 				blocksFree += buffer[bamOffset + bamTrack * BAM_ENTRY_SIZE];
-
-			y_px = 0;
-			for (u32 bit = 0; bit < DiskImage::SectorsPerTrackD64(bamTrack); bit++)
-			{
-				u32 bits = buffer[bamOffset + 1 + (bit >> 3) + bamTrack * BAM_ENTRY_SIZE];
-
-				if (!guess40 && bamTrack>= 35)
-					thisColour = 0;
-				else if (bits & (1 << (bit & 0x7)))
-					thisColour = freeColour;
-				else
-					thisColour = usedColour;
-
-// highight track 18
-				if ((bamTrack + 1) == 18)
-					screenMain->DrawRectangle(x_px, y_px, x_px+x_size, y_px+y_size, textColour);
-
-				screenMain->DrawRectangle(x_px+1, y_px+1, x_px+x_size-1, y_px+y_size-1, thisColour);
-
-				y_px += y_size;
-				bits <<= 1;
-			}
-			x_px += x_size;
 		}
+
+		DrawDiskCircular(screenMain, bmBAMOffsetX, 0, PNG_WIDTH, PNG_HEIGHT,
+			buffer, lastTrackUsed, BAM_OFFSET, guess40,
+			freeColour, usedColour, textColour);
 
 		x = 0;
 		y = 0;
