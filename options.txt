@@ -12,6 +12,17 @@ deviceID = 9
 //If you are using a 7407
 //invertIECOutputs = 0
 
+// Cartridge fast loaders without a per-bit handshake (e.g. EPYX Fast Load, Action
+// Replay, TFC III) sample the IEC bus at fixed cycle offsets. The emulated drive can
+// drive CLK/DATA earlier in each phi2 cycle than a real 1541's VIA outputs, which can
+// corrupt these transfers (garbage on screen / bad program loaded).
+// This option delays the outputs later into the cycle. Each unit is one >100ns timer
+// read. Default 0 keeps the original timing.
+// NOTE: tuned for a Pi Zero - its per-cycle budget is tight, so keep this small (1-2).
+// Larger values risk exceeding the 1us cycle and losing sync. Adjust if EPYX still
+// corrupts: try 1, then 3. On faster Pis (3/4) a higher value may be needed instead.
+busOutputDelay = 2
+
 // If you are using the Pi's composite video out then these options allow you to experiment with the display resolution
 //ScreenWidth = 512
 //ScreenHeight = 384

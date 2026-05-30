@@ -67,6 +67,10 @@ public:
 	inline unsigned int SoundOnGPIO() const { return soundOnGPIO; }
 	inline unsigned int SoundOnGPIODuration() const { return soundOnGPIODuration; }
 	inline unsigned int SoundOnGPIOFreq() const { return soundOnGPIOFreq; }
+	// Number of dummy system-timer reads used to push the emulated drive's IEC
+	// outputs later into the phi2 cycle (each read is >100ns on a Pi).
+	// Helps handshake-free cartridge fast loaders (e.g. EPYX Fast Load) on fast Pis.
+	inline unsigned int GetBusOutputDelay() const { return busOutputDelay; }
 	inline unsigned int SplitIECLines() const { return splitIECLines; }
 	inline unsigned int InvertIECInputs() const { return invertIECInputs; }
 	inline unsigned int InvertIECOutputs() const { return invertIECOutputs; }
@@ -134,6 +138,7 @@ private:
 	unsigned int soundOnGPIO;
 	unsigned int soundOnGPIODuration;
 	unsigned int soundOnGPIOFreq;
+	unsigned int busOutputDelay;
 	unsigned int invertIECInputs;
 	unsigned int invertIECOutputs;
 	unsigned int splitIECLines;

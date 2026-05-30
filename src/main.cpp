@@ -811,6 +811,11 @@ EXIT_TYPE Emulate1541(FileBrowser* fileBrowser)
 	IEC_Bus::ReadBrowseMode();
 
 	bool extraRAM = options.GetExtraRAM();
+	// Push the emulated drive's IEC outputs later into the phi2 cycle to match real
+	// 1541 VIA output timing. On fast Pis the outputs are otherwise driven very early
+	// in the cycle, which breaks handshake-free cartridge fast loaders such as EPYX
+	// Fast Load. Each iteration is a single (>100ns) system-timer read. Default 0.
+	unsigned busOutputDelay = options.GetBusOutputDelay();
 	DataBusReadFn dataBusRead = extraRAM ? read6502ExtraRAM : read6502;
 	DataBusWriteFn dataBusWrite = extraRAM ? write6502ExtraRAM : write6502;
 	pi1541.m6502.SetBusFunctions(dataBusRead, dataBusWrite);
@@ -883,10 +888,14 @@ EXIT_TYPE Emulate1541(FileBrowser* fileBrowser)
 
 		pi1541.m6502.Step();	// If the CPU reads or writes to the VIA then clk and data can change
 
-		//To artificialy delay the outputs later into the phi2's cycle (do this on future Pis that will be faster and perhaps too fast)
-		//read32(ARM_SYSTIMER_CLO);	//Each one of these is > 100ns
-		//read32(ARM_SYSTIMER_CLO);
-		//read32(ARM_SYSTIMER_CLO);
+		// Artificially delay the outputs later into the phi2's cycle. On fast Pis the
+		// emulated CPU step completes very early in the 1us cycle, so the IEC lines are
+		// driven much earlier than a real 1541's VIA outputs settle. Handshake-free
+		// cartridge fast loaders (e.g. EPYX Fast Load) sample the bus at fixed cycle
+		// offsets and misread these early edges, corrupting the transfer. Each read is
+		// >100ns. Tunable via the busOutputDelay option (default 0 = original timing).
+		for (unsigned busDelay = 0; busDelay < busOutputDelay; ++busDelay)
+			read32(ARM_SYSTIMER_CLO);
 
 //		IEC_Bus::ReadEmulationMode1541();
 		if (refreshOutsAfterCPUStep)
